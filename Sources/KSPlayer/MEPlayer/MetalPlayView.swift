@@ -392,12 +392,21 @@ public final class MetalPlayView: UIView, VideoOutput {
             let position = frame.position
             let fps = frame.fps
             let criteria = frame.criteriaFormatDescription
+            // Decoded ahead (dolbyVisionDecodeAhead): the image is public as
+            // `pixelBuffer`, as on the Metal / display-layer paths, so the app
+            // can look at the picture (scene brightness, snapshots). Only a
+            // reference — the layer holds the same image until it is shown.
+            // Compressed samples have no image; `pixelBuffer` stays nil then.
+            let image = sampleBuffer.isDoNotDisplay ? nil : sampleBuffer.imageBuffer
             // Again when the picture switches between Dolby Vision and its
             // HDR10 base layer (KSOptions.dolbyVisionAsHDR10).
             let sendCriteria = passthroughCriteriaDovi != frame.isDovi
             passthroughCriteriaDovi = frame.isDovi
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if let image {
+                    self.pixelBuffer = image
+                }
                 self.renderSource?.setVideo(time: time, position: position)
                 if sendCriteria {
                     // TV mode (Dolby Vision, frame rate) from the format
