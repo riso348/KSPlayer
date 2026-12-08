@@ -12,10 +12,16 @@
 //  thermal state "serious". URLSession decrypts with the CPU's AES
 //  instructions.
 //
-//  Behaves like FFmpeg's http protocol with reconnect: one streaming Range
-//  request from the read position, a fresh one on every seek outside what
-//  is buffered, and resuming where it stopped when a connection drops.
-//  Read-ahead is bounded (the task is suspended, TCP does the rest).
+//  Behaves like FFmpeg's http protocol with reconnect: Range requests from
+//  the read position, a fresh one on every seek outside what is buffered,
+//  and resuming where it stopped when a connection drops.
+//
+//  Read-ahead is bounded by asking for the file one window at a time; the
+//  next window is requested once the reader has made room. It used to be a
+//  single open-ended request paused with URLSessionTask.suspend(), which is
+//  not flow control: on Apple TV (2026-12-07/08) a suspended task now and
+//  then kept loading the rest of the file into memory at line rate (about
+//  125 MB/s), and tvOS killed the app at its 2.1 GB limit ten seconds later.
 //
 
 import FFmpegKit
@@ -23,9 +29,12 @@ import Foundation
 import Libavformat
 
 public final class URLSessionAVIOContext: AbstractAVIOContext {
-    /// Bytes fetched ahead of the read position before the transfer pauses.
-    private static let maxAhead = 32 * 1024 * 1024
+    /// Bytes per Range request. With `resumeBelow`, at most 48 MB are held.
+    private static let window: Int64 = 32 * 1024 * 1024
+    /// The next window is requested when less than this is left to read.
     private static let resumeBelow = 16 * 1024 * 1024
+    /// Only for a server that ignores Range and sends the whole file.
+    private static let maxAhead = 32 * 1024 * 1024
     private static let readTimeout: TimeInterval = 30
     private static let maxRetries = 8
 
@@ -38,7 +47,10 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
     // Guarded by `condition`.
     /// Downloaded, not yet read; starts at `chunksStart`.
     private var chunks = [Data]()
-    private var chunksBytes = 0
+    private var chunksBytes = 0 {
+        didSet { Self.count(buffered: chunksBytes - oldValue) }
+    }
+
     private var chunksStart: Int64 = 0
     private var position: Int64 = 0
     private var total: Int64 = -1
@@ -48,6 +60,12 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
     private var task: URLSessionDataTask?
     /// Bumped per request, so callbacks of a cancelled one are ignored.
     private var generation = 0
+    /// Where the response in flight ends (exclusive).
+    private var windowEnd: Int64 = 0
+    /// The last window is in and the next one waits for the reader.
+    private var idle = false
+    /// The server answered 200 to a Range request: one endless response.
+    private var unbounded = false
     private var suspended = false
     private var retries = 0
     /// After redirects (e.g. /api/stream/… → CDN), used for later ranges.
@@ -112,6 +130,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
             suspended = false
             task?.resume()
         }
+        topUp()
         return Int32(copied)
     }
 
@@ -198,6 +217,13 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         chunksBytes -= dropped
         chunksStart += Int64(dropped)
         position += Int64(dropped)
+        topUp()
+    }
+
+    /// The next window, once the reader has made room for it.
+    private func topUp() {
+        guard idle, !closed, chunksBytes < Self.resumeBelow else { return }
+        request(from: chunksStart + Int64(chunksBytes))
     }
 
     /// New request from `offset`, dropping the buffer (a seek).
@@ -209,13 +235,15 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         request(from: offset, resolved: resolved)
     }
 
-    /// New request continuing after what is buffered (a reconnect).
+    /// New request continuing after what is buffered (the next window, or a reconnect).
     private func request(from offset: Int64, resolved: Bool = true) {
         generation += 1
         task?.cancel()
         finished = false
         failure = nil
         suspended = false
+        unbounded = false
+        idle = false
         if total >= 0, offset >= total {
             finished = true
             condition.broadcast()
@@ -225,7 +253,10 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        // Past the end of the file is fine: the server answers with what there is.
+        windowEnd = offset + Self.window
+        request.setValue("bytes=\(offset)-\(windowEnd - 1)", forHTTPHeaderField: "Range")
+        Self.countRequest()
         let task = session.dataTask(with: request)
         task.taskDescription = String(generation)
         self.task = task
@@ -243,22 +274,43 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
                 request(from: chunksStart + Int64(chunksBytes), resolved: false)
                 return false
             }
+            if http.statusCode == 416, total < 0 {
+                // A window past the end of a file whose size the server never gave.
+                finished = true
+                condition.broadcast()
+                return false
+            }
+            if http.statusCode == 429 || http.statusCode >= 500, retryLater("HTTP \(http.statusCode)") {
+                return false
+            }
             failure = swift_AVERROR(EIO)
             KSLog("[urlsession] HTTP \(http.statusCode)")
             condition.broadcast()
             return false
         }
         resolvedURL = http.url
-        if http.statusCode == 200, chunksStart > 0 {
-            // No range support: cannot seek.
-            failure = swift_AVERROR(ESPIPE)
-            condition.broadcast()
-            return false
-        }
-        if let range = http.value(forHTTPHeaderField: "Content-Range"), let slash = range.lastIndex(of: "/"), let size = Int64(range[range.index(after: slash)...]) {
-            total = size
-        } else if http.expectedContentLength > 0 {
-            total = chunksStart + http.expectedContentLength
+        if http.statusCode == 200 {
+            if chunksStart + Int64(chunksBytes) > 0 {
+                // No range support: cannot seek.
+                failure = swift_AVERROR(ESPIPE)
+                condition.broadcast()
+                return false
+            }
+            unbounded = true
+            windowEnd = .max
+            if http.expectedContentLength > 0 {
+                total = http.expectedContentLength
+            }
+        } else if let range = http.value(forHTTPHeaderField: "Content-Range") {
+            // "bytes 0-1023/146515"
+            if let slash = range.lastIndex(of: "/") {
+                if let size = Int64(range[range.index(after: slash)...]) {
+                    total = size
+                }
+                if let dash = range[..<slash].lastIndex(of: "-"), let last = Int64(range[range.index(after: dash) ..< slash]) {
+                    windowEnd = last + 1
+                }
+            }
         }
         retries = 0
         condition.broadcast()
@@ -271,7 +323,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         guard task.taskDescription == String(generation) else { return }
         chunks.append(data)
         chunksBytes += data.count
-        if chunksBytes > Self.maxAhead, !suspended {
+        if unbounded, chunksBytes > Self.maxAhead, !suspended {
             suspended = true
             task.suspend()
         }
@@ -285,25 +337,65 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         let end = chunksStart + Int64(chunksBytes)
         if total >= 0, end >= total {
             finished = true
-        } else if retries < Self.maxRetries {
-            // Dropped mid-file: carry on from where the data stopped.
-            retries += 1
-            KSLog("[urlsession] connection ended at \(end) (\(error?.localizedDescription ?? "no error")), retry \(retries)")
-            let delay = min(Double(retries) * 0.5, 3)
-            let gen = generation
-            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self else { return }
-                self.condition.lock()
-                defer { self.condition.unlock() }
-                // A seek in the meantime started its own request.
-                guard gen == self.generation, !self.closed else { return }
-                self.request(from: self.chunksStart + Int64(self.chunksBytes))
-            }
+        } else if error == nil, end >= windowEnd {
+            // The window is in.
+            idle = true
+            topUp()
+            return
+        } else if retryLater("connection ended at \(end) (\(error?.localizedDescription ?? "no error"))") {
+            // Dropped mid-file: carries on from where the data stopped.
             return
         } else {
             failure = swift_AVERROR(EIO)
         }
         condition.broadcast()
+    }
+
+    /// Another request from where the data stopped, after a pause. False when out of tries.
+    private func retryLater(_ reason: String) -> Bool {
+        guard retries < Self.maxRetries else { return false }
+        retries += 1
+        KSLog("[urlsession] \(reason), retry \(retries)")
+        let delay = min(Double(retries) * 0.5, 3)
+        let gen = generation
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.condition.lock()
+            defer { self.condition.unlock() }
+            // A seek in the meantime started its own request.
+            guard gen == self.generation, !self.closed else { return }
+            self.request(from: self.chunksStart + Int64(self.chunksBytes))
+        }
+        return true
+    }
+
+    // MARK: - Diagnostics
+
+    private static let statsLock = NSLock()
+    private static var statsBuffered = 0
+    private static var statsRequests = 0
+
+    /// Downloaded and not yet read (all open inputs), and Range requests sent so far.
+    public static var diagnostics: (bufferedBytes: Int, requests: Int) {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return (statsBuffered, statsRequests)
+    }
+
+    private static func count(buffered delta: Int) {
+        statsLock.lock()
+        statsBuffered += delta
+        statsLock.unlock()
+    }
+
+    private static func countRequest() {
+        statsLock.lock()
+        statsRequests += 1
+        statsLock.unlock()
+    }
+
+    deinit {
+        Self.count(buffered: -chunksBytes)
     }
 
     private final class Loader: NSObject, URLSessionDataDelegate {
