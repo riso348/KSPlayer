@@ -490,12 +490,18 @@ extension KSMEPlayer: MediaPlayerProtocol {
     /// `tracks(mediaType: .audio)` (`isExternal`), so `select(track:)`
     /// switches between it and the built-in ones. `completion(false)` = the
     /// input could not be opened and nothing changed.
+    /// `completion` runs on the main queue (the input opens on a background one).
     public func setExternalAudio(url: URL?, offset: TimeInterval = 0, completion: ((Bool) -> Void)? = nil) {
         playerItem.setExternalAudio(url: url, offset: offset) { [weak self] switched in
             if switched {
                 self?.audioOutput.flush()
             }
-            completion?(switched)
+            guard let completion else { return }
+            if Thread.isMainThread {
+                completion(switched)
+            } else {
+                DispatchQueue.main.async { completion(switched) }
+            }
         }
     }
 }
