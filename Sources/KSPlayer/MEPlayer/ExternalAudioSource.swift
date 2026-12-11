@@ -19,6 +19,12 @@
 //  a Matroska seek lands on a cluster, up to seconds early, and that audio
 //  would play over a frozen first frame.
 //
+//  A file still being written (progressive playback, RMDB phase 19-09):
+//  a read past what is written waits on the network. Every `hold()` (a
+//  seek) aborts such a wait (URLSessionAVIOContext.shouldAbort), so the
+//  seek does not queue behind it; the app keeps seeks inside the written
+//  part anyway.
+//
 //  Back-pressure: reads only while it is less than `maxBufferDuration`
 //  ahead of the playback position (by packet timestamps — the track's
 //  loadedTime counts packets at a nominal 48/s, off by 2x for HE-AAC);
@@ -57,6 +63,12 @@ final class ExternalAudioSource {
     private var isClosed = false
     /// Read thread: main-timeline seconds (absolute) of the last packet handed over.
     private var lastDelivered: TimeInterval?
+    /// Abort of a blocked network read: `hold()` bumps `abortRequests`; an
+    /// operation started at an older count gives up. Own lock — asked from
+    /// inside the AVIO context's lock, so never nested with `condition`.
+    private let abortLock = NSLock()
+    private var abortRequests = 0
+    private var operationAbortMark = 0
 
     /// A packet of the current generation; called with the source's lock held.
     var deliver: ((Packet) -> Void)?
@@ -92,6 +104,9 @@ final class ExternalAudioSource {
         ctx.pointee.interrupt_callback = interruptCB
         var avOptions = options.formatContextOptions.avOptions
         if let io = options.process(externalAudioURL: url) {
+            if let urlSession = io as? URLSessionAVIOContext {
+                urlSession.shouldAbort = { [weak self] in self?.isAbortRequested ?? true }
+            }
             self.io = io
             ioContext = io.getContext()
             ctx.pointee.pb = ioContext
@@ -157,6 +172,9 @@ final class ExternalAudioSource {
 
     /// Stop delivering: a seek is about to flush the audio track.
     func hold() {
+        abortLock.lock()
+        abortRequests &+= 1
+        abortLock.unlock()
         condition.lock()
         generation += 1
         holding = true
@@ -187,6 +205,19 @@ final class ExternalAudioSource {
 
     // MARK: - Read thread
 
+    private var isAbortRequested: Bool {
+        abortLock.lock()
+        defer { abortLock.unlock() }
+        return abortRequests != operationAbortMark
+    }
+
+    /// Before a read or seek: only a `hold()` from now on aborts it.
+    private func beginOperation() {
+        abortLock.lock()
+        operationAbortMark = abortRequests
+        abortLock.unlock()
+    }
+
     private func readLoop() {
         var failures = 0
         while true {
@@ -212,6 +243,7 @@ final class ExternalAudioSource {
 
             let packet = Packet()
             guard let corePacket = packet.corePacket else { break }
+            beginOperation()
             let result = av_read_frame(formatCtx, corePacket)
             if result == 0 {
                 failures = 0
@@ -288,6 +320,12 @@ final class ExternalAudioSource {
         let externalTime = max(mainTime - offset, 0)
         let timestamp = Int64(externalTime * Double(AV_TIME_BASE))
         let started = CACurrentMediaTime()
+        // A read aborted by `hold()` left the AVIO context in error / EOF.
+        if let pb = formatCtx.pointee.pb {
+            pb.pointee.eof_reached = 0
+            pb.pointee.error = 0
+        }
+        beginOperation()
         var result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp, timestamp, 0)
         if result < 0 {
             result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp, Int64.max, 0)

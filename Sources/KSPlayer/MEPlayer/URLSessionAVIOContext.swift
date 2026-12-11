@@ -71,6 +71,16 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
     private var retries = 0
     /// After redirects (e.g. /api/stream/… → CDN), used for later ranges.
     private var resolvedURL: URL?
+    /// A response came in: from now on `total` < 0 means the server does not
+    /// know the size (a file still being written, `Content-Range: …/*`).
+    private var responded = false
+
+    /// Asked while a read waits for the network: true = give up now
+    /// (`AVERROR_EXIT`). ExternalAudioSource sets it so that a seek does not
+    /// wait for a read blocked at the end of a file still being written.
+    /// Called with the context's lock held; must not block.
+    public var shouldAbort: (() -> Bool)?
+    private static let abortPoll: TimeInterval = 0.2
 
     public init(url: URL, headers: [String: String] = [:], window: Int64 = 32 * 1024 * 1024) {
         originalURL = url
@@ -102,10 +112,16 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         defer { condition.unlock() }
         let deadline = Date().addingTimeInterval(Self.readTimeout)
         while chunksBytes == 0, !finished, failure == nil, !closed {
-            if !condition.wait(until: deadline) {
+            if shouldAbort?() == true {
+                return swift_AVERROR_EXIT
+            }
+            let now = Date()
+            if now >= deadline {
                 KSLog("[urlsession] read timed out at \(position)")
                 return swift_AVERROR(ETIMEDOUT)
             }
+            // In slices only when someone may abort; otherwise one wait as before.
+            _ = condition.wait(until: shouldAbort == nil ? deadline : min(deadline, now.addingTimeInterval(Self.abortPoll)))
         }
         if closed { return swift_AVERROR_EXIT }
         if chunksBytes == 0 {
@@ -168,7 +184,10 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
                     suspended = false
                     task?.resume()
                 }
-                if !condition.wait(until: deadline) { break }
+                if shouldAbort?() == true { break }
+                let now = Date()
+                if now >= deadline { break }
+                _ = condition.wait(until: shouldAbort == nil ? deadline : min(deadline, now.addingTimeInterval(Self.abortPoll)))
             }
             if chunksStart + Int64(chunksBytes) >= target {
                 discard(Int(target - position))
@@ -183,7 +202,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         condition.lock()
         defer { condition.unlock() }
         let deadline = Date().addingTimeInterval(Self.readTimeout)
-        while total < 0, failure == nil, !finished, !closed {
+        while total < 0, !responded, failure == nil, !finished, !closed {
             if !condition.wait(until: deadline) { break }
         }
         return total
@@ -292,6 +311,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
             return false
         }
         resolvedURL = http.url
+        responded = true
         if http.statusCode == 200 {
             if chunksStart + Int64(chunksBytes) > 0 {
                 // No range support: cannot seek.
