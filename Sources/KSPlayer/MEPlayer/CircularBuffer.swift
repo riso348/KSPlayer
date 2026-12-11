@@ -148,6 +148,14 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         condition.broadcast()
     }
 
+    /// Wakes a `pop(wait: true)` without adding anything (it returns nil),
+    /// so the consumer can look at its end-of-file flag again.
+    public func wake() {
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+    }
+
     public func shutdown() {
         destroyed = true
         flush()

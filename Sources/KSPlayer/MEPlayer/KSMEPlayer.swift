@@ -482,6 +482,22 @@ extension KSMEPlayer: MediaPlayerProtocol {
             audioOutput.flush()
         }
     }
+
+    /// RMDB fork: play the audio of a second input (e.g. a dubbed track of
+    /// the same episode) instead of the current audio, without restarting
+    /// the picture; nil = back to the built-in audio. `offset` as in
+    /// `KSOptions.externalAudioOffset`. The external track then shows up in
+    /// `tracks(mediaType: .audio)` (`isExternal`), so `select(track:)`
+    /// switches between it and the built-in ones. `completion(false)` = the
+    /// input could not be opened and nothing changed.
+    public func setExternalAudio(url: URL?, offset: TimeInterval = 0, completion: ((Bool) -> Void)? = nil) {
+        playerItem.setExternalAudio(url: url, offset: offset) { [weak self] switched in
+            if switched {
+                self?.audioOutput.flush()
+            }
+            completion?(switched)
+        }
+    }
 }
 
 @available(tvOS 14.0, *)

@@ -35,7 +35,32 @@ public final class MEPlayerItem: Sendable {
     private var videoAudioTracks = [CapacityProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
-    private(set) var assetTracks = [FFmpegAssetTrack]()
+    // Locked: an external audio track can be swapped on the main thread
+    // while the read thread looks packets' tracks up (setExternalAudio).
+    private let assetTracksLock = NSLock()
+    private var _assetTracks = [FFmpegAssetTrack]()
+    private(set) var assetTracks: [FFmpegAssetTrack] {
+        get {
+            assetTracksLock.lock()
+            defer { assetTracksLock.unlock() }
+            return _assetTracks
+        }
+        set {
+            assetTracksLock.lock()
+            _assetTracks = newValue
+            assetTracksLock.unlock()
+        }
+    }
+
+    /// RMDB fork: audio from KSOptions.externalAudioURL / setExternalAudio.
+    private var externalAudio: ExternalAudioSource?
+    /// Read thread: the external audio starts at the first video packet after a seek.
+    private var externalAudioAwaitingStart = false
+    /// The external audio track is the one playing (not a built-in one).
+    private var isExternalAudioActive: Bool {
+        externalAudio?.track?.isEnabled == true
+    }
+
     private var videoAdaptation: VideoAdaptationState?
     private var videoDisplayCount = UInt8(0)
     private var seekByBytes = false
@@ -245,6 +270,9 @@ extension MEPlayerItem {
         duration = TimeInterval(max(formatCtx.pointee.duration, 0) / Int64(AV_TIME_BASE))
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
+        if let url = options.externalAudioURL, let source = openExternalAudio(url: url, offset: options.externalAudioOffset) {
+            attach(externalAudio: source)
+        }
         if formatCtx.pointee.nb_chapters > 0 {
             chapters.removeAll()
             for i in 0 ..< formatCtx.pointee.nb_chapters {
@@ -334,13 +362,125 @@ extension MEPlayerItem {
     }
 
     private func updateAudioPassthrough(selected: FFmpegAssetTrack) {
+        // External audio is always decoded to PCM.
         for track in assetTracks where track.mediaType == .audio {
             track.isPassthrough = track === selected && options.eac3Passthrough && Self.canUseSystemRenderers
-                && track.codecID == AV_CODEC_ID_EAC3
+                && track.codecID == AV_CODEC_ID_EAC3 && !track.isExternal
             #if canImport(RMDBTrueHD)
             track.isAtmosRendering = track === selected && options.trueHDAtmosRendering && Self.canUseSystemRenderers
-                && track.isTrueHDAtmos
+                && track.isTrueHDAtmos && !track.isExternal
             #endif
+        }
+    }
+
+    // MARK: External audio (RMDB fork)
+
+    /// Opens a second input for its audio. Blocks (network); nil when it
+    /// can't be played — the built-in audio then stays.
+    private func openExternalAudio(url: URL, offset: TimeInterval) -> ExternalAudioSource? {
+        let source = ExternalAudioSource(url: url, offset: offset, mainStartTime: startTime.seconds, options: options)
+        // Outside the file's stream indexes, so its decoder never collides with one of theirs.
+        let trackID = Int32(10000 + (assetTracks.map(\.trackID).max() ?? 0) + 1)
+        guard source.open(trackID: trackID), source.track != nil else {
+            KSLog("[extaudio] cannot open the external audio, the built-in audio plays")
+            return nil
+        }
+        source.deliver = { [weak self] packet in
+            guard let self else { return }
+            if self.options.readAudioTime == 0 {
+                self.options.readAudioTime = CACurrentMediaTime()
+            }
+            self.audioTrack?.putPacket(packet: packet)
+        }
+        source.isFull = { [weak self] lastDelivered in
+            guard let self else { return false }
+            return lastDelivered - (self.currentPlaybackTime + self.startTime.seconds) >= self.options.maxBufferDuration
+        }
+        source.didReachEnd = { [weak self] in
+            guard let self, let audioTrack = self.audioTrack, self.isExternalAudioActive else { return }
+            audioTrack.isEndOfFile = true
+            // The decode thread may be waiting for a packet that won't come.
+            (audioTrack as? AsyncPlayerItemTrack<AudioFrame>)?.packetQueue.wake()
+        }
+        return source
+    }
+
+    /// Makes an opened external source the playing audio (open thread, or
+    /// main thread from setExternalAudio, which seeks afterwards).
+    private func attach(externalAudio source: ExternalAudioSource) {
+        guard let track = source.track else { return }
+        if let old = externalAudio {
+            old.shutdown()
+            assetTracks.removeAll { $0 === old.track }
+        }
+        assetTracks.append(track)
+        for audio in assetTracks where audio.mediaType == .audio {
+            audio.isEnabled = audio === track
+        }
+        updateAudioPassthrough(selected: track)
+        if audioTrack == nil {
+            let fps = max(track.nominalFrameRate, 44)
+            let frameCapacity = options.audioFrameMaxCount(fps: fps, channelCount: Int(track.audioDescriptor?.audioFormat.channelCount ?? 2))
+            let newTrack = options.syncDecodeAudio ? SyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options)
+            newTrack.delegate = self
+            allPlayerItemTracks.append(newTrack)
+            audioTrack = newTrack
+            videoAudioTracks.append(newTrack)
+            isAudioStalled = false
+        }
+        externalAudio = source
+        externalAudioAwaitingStart = true
+        source.startThread()
+        if videoTrack == nil {
+            source.start(at: options.startPlayTime)
+            externalAudioAwaitingStart = false
+        }
+        KSLog("[extaudio] playing \(source.description)")
+    }
+
+    /// Replaces the audio by a second input's at run time (picture keeps
+    /// playing), or with nil goes back to the built-in audio. Opens on a
+    /// background queue; `completion(true)` on the main thread once switched.
+    func setExternalAudio(url: URL?, offset: TimeInterval, completion: @escaping (Bool) -> Void) {
+        guard let url else {
+            runOnMainThread { [weak self] in
+                guard let self else { return }
+                let builtIn = self.assetTracks.first { $0.mediaType == .audio && !$0.isExternal }
+                if let builtIn, !builtIn.isEnabled {
+                    _ = self.select(track: builtIn)
+                }
+                if let old = self.externalAudio {
+                    old.shutdown()
+                    self.assetTracks.removeAll { $0 === old.track }
+                    self.externalAudio = nil
+                }
+                self.options.externalAudioURL = nil
+                completion(builtIn != nil)
+            }
+            return
+        }
+        guard [MESourceState.reading, .paused, .seeking, .finished].contains(state) else {
+            // Not open yet: openThread picks it up.
+            options.externalAudioURL = url
+            options.externalAudioOffset = offset
+            completion(true)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let source = self.openExternalAudio(url: url, offset: offset)
+            runOnMainThread { [weak self] in
+                guard let self, let source, self.state != .closed else {
+                    source?.shutdown()
+                    completion(false)
+                    return
+                }
+                self.options.externalAudioURL = url
+                self.options.externalAudioOffset = offset
+                self.attach(externalAudio: source)
+                self.seek(time: self.currentPlaybackTime) { _ in }
+                completion(true)
+            }
         }
     }
 
@@ -532,7 +672,17 @@ extension MEPlayerItem {
                     continue
                 }
                 isSeek = true
+                // Nothing the external input read before the seek may arrive after the flush.
+                externalAudio?.hold()
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
+                if let externalAudio {
+                    if videoTrack == nil {
+                        externalAudio.start(at: seekToTime)
+                    } else {
+                        // Where the picture really starts: see reading().
+                        externalAudioAwaitingStart = true
+                    }
+                }
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.seekingCompletionHandler?(result >= 0)
@@ -586,6 +736,12 @@ extension MEPlayerItem {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
                     }
+                    if externalAudioAwaitingStart, let externalAudio {
+                        // First picture after open / seek (the key frame at or
+                        // before the target): the external audio starts here.
+                        externalAudioAwaitingStart = false
+                        externalAudio.start(at: packet.seconds - startTime.seconds)
+                    }
                     videoTrack?.putPacket(packet: packet)
                 } else if first.mediaType == .audio {
                     if options.readAudioTime == 0 {
@@ -602,7 +758,16 @@ extension MEPlayerItem {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
-                    allPlayerItemTracks.forEach { $0.isEndOfFile = true }
+                    if isExternalAudioActive {
+                        // The external input ends the audio (ExternalAudioSource.didReachEnd).
+                        allPlayerItemTracks.forEach { track in
+                            if track !== audioTrack {
+                                track.isEndOfFile = true
+                            }
+                        }
+                    } else {
+                        allPlayerItemTracks.forEach { $0.isEndOfFile = true }
+                    }
                     state = .finished
                 }
             } else {
@@ -659,6 +824,7 @@ extension MEPlayerItem: MediaPlayback {
     public func shutdown() {
         guard state != .closed else { return }
         state = .closed
+        externalAudio?.shutdown()
         av_packet_free(&outputPacket)
         stopRecord()
         // 故意循环引用。等结束了。才释放
@@ -707,6 +873,7 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        externalAudio?.hold()
         if state == .reading || state == .paused {
             seekTime = time
             state = .seeking
@@ -730,17 +897,26 @@ extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
         let loadingState = options.playable(capacitys: videoAudioTracks, isFirst: isFirst, isSeek: isSeek)
         delegate?.sourceDidChange(loadingState: loadingState)
+        // With external audio the main input carries only the picture: its
+        // reading is bounded by the video buffer alone (the audio has its own
+        // reader). Otherwise a slow external input would keep the minimum
+        // low and video would be read without limit.
+        let mainLoadedTime = isExternalAudioActive ? (videoTrack?.loadedTime ?? loadingState.loadedTime) : loadingState.loadedTime
         if loadingState.isPlayable {
             isFirst = false
             isSeek = false
-            if loadingState.loadedTime > options.maxBufferDuration {
+            if mainLoadedTime > options.maxBufferDuration {
                 adaptableVideo(loadingState: loadingState)
                 pause()
-            } else if loadingState.loadedTime < options.maxBufferDuration / 2 {
+            } else if mainLoadedTime < options.maxBufferDuration / 2 {
                 resume()
             }
         } else {
-            resume()
+            if isExternalAudioActive, mainLoadedTime > options.maxBufferDuration {
+                pause()
+            } else {
+                resume()
+            }
             adaptableVideo(loadingState: loadingState)
         }
     }

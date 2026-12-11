@@ -137,6 +137,22 @@ open class KSOptions {
     /// Set once the opened stream's video track actually goes through passthrough.
     public internal(set) var isVideoPassthroughActive = false
 
+    // MARK: External audio (RMDB fork)
+
+    /// Audio from a second input (e.g. a dubbed track of the same episode)
+    /// played instead of the main input's own audio, on the same clocks.
+    /// Read when the main input opens; at run time use
+    /// `KSMEPlayer.setExternalAudio(url:offset:)`. When it cannot be opened,
+    /// the main input's audio plays. See ExternalAudioSource.
+    public var externalAudioURL: URL?
+    /// Seconds added to the external input's timestamps, like
+    /// `ffmpeg -itsoffset`: negative = the external audio is late (it is
+    /// played earlier). 0 when the offset is already in the file.
+    public var externalAudioOffset: TimeInterval = 0
+    /// Which audio stream of the external input (0 = its first audio
+    /// stream, like `-map 0:a:0`); nil = FFmpeg's best audio stream.
+    public var externalAudioStreamIndex: Int?
+
     public internal(set) var formatName = ""
     public internal(set) var prepareTime = 0.0
     public internal(set) var dnsStartTime = 0.0
@@ -492,6 +508,16 @@ open class KSOptions {
         // RMDB fork: http(s) through URLSession (hardware AES), see URLSessionAVIOContext.
         if urlSessionIO, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
             return URLSessionAVIOContext(url: url, headers: httpHeaders)
+        }
+        return nil
+    }
+
+    /// Input of `externalAudioURL`. URLSession with small read-ahead windows:
+    /// an audio-only file needs little, and the video input already holds up
+    /// to 48 MB (see URLSessionAVIOContext).
+    open func process(externalAudioURL url: URL) -> AbstractAVIOContext? {
+        if urlSessionIO, let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            return URLSessionAVIOContext(url: url, headers: httpHeaders, window: 8 * 1024 * 1024)
         }
         return nil
     }

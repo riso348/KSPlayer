@@ -10,7 +10,7 @@ import FFmpegKit
 import Libavformat
 
 public class FFmpegAssetTrack: MediaPlayerTrack {
-    public private(set) var trackID: Int32 = 0
+    public internal(set) var trackID: Int32 = 0
     public let codecName: String
     public var name: String = ""
     public private(set) var languageCode: String?
@@ -45,6 +45,9 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public internal(set) var isPassthrough = false
     /// Decoded by TrueHDAtmosDecode (objects → 7.1.4) instead of FFmpeg.
     public internal(set) var isAtmosRendering = false
+    /// Audio of a second input (`KSOptions.externalAudioURL`), not of the
+    /// played file. Its trackID is outside the file's stream indexes.
+    public internal(set) var isExternal = false
     /// TrueHD that FFmpeg marks as Atmos (AV_PROFILE_TRUEHD_ATMOS), 48 kHz.
     var isTrueHDAtmos: Bool {
         codecpar.codec_id == AV_CODEC_ID_TRUEHD && codecpar.profile == 30 && codecpar.sample_rate == 48000

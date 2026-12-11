@@ -29,10 +29,11 @@ import Foundation
 import Libavformat
 
 public final class URLSessionAVIOContext: AbstractAVIOContext {
-    /// Bytes per Range request. With `resumeBelow`, at most 48 MB are held.
-    private static let window: Int64 = 32 * 1024 * 1024
+    /// Bytes per Range request (32 MB by default). With `resumeBelow`
+    /// (half of it), at most 1.5 windows are held.
+    private let window: Int64
     /// The next window is requested when less than this is left to read.
-    private static let resumeBelow = 16 * 1024 * 1024
+    private let resumeBelow: Int
     /// Only for a server that ignores Range and sends the whole file.
     private static let maxAhead = 32 * 1024 * 1024
     private static let readTimeout: TimeInterval = 30
@@ -71,9 +72,11 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
     /// After redirects (e.g. /api/stream/… → CDN), used for later ranges.
     private var resolvedURL: URL?
 
-    public init(url: URL, headers: [String: String] = [:]) {
+    public init(url: URL, headers: [String: String] = [:], window: Int64 = 32 * 1024 * 1024) {
         originalURL = url
         self.headers = headers
+        self.window = max(window, 1024 * 1024)
+        resumeBelow = Int(self.window / 2)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
@@ -126,7 +129,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
         chunksBytes -= copied
         chunksStart += Int64(copied)
         position += Int64(copied)
-        if suspended, chunksBytes < Self.resumeBelow {
+        if suspended, chunksBytes < resumeBelow {
             suspended = false
             task?.resume()
         }
@@ -222,7 +225,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
 
     /// The next window, once the reader has made room for it.
     private func topUp() {
-        guard idle, !closed, chunksBytes < Self.resumeBelow else { return }
+        guard idle, !closed, chunksBytes < resumeBelow else { return }
         request(from: chunksStart + Int64(chunksBytes))
     }
 
@@ -254,7 +257,7 @@ public final class URLSessionAVIOContext: AbstractAVIOContext {
             request.setValue(value, forHTTPHeaderField: key)
         }
         // Past the end of the file is fine: the server answers with what there is.
-        windowEnd = offset + Self.window
+        windowEnd = offset + window
         request.setValue("bytes=\(offset)-\(windowEnd - 1)", forHTTPHeaderField: "Range")
         Self.countRequest()
         let task = session.dataTask(with: request)
